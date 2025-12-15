@@ -90,6 +90,78 @@ class TableDataRenderer(BaseRenderer):
         
         return ""
 
+    def is_title_row(self, row_cells: Dict[int, TableCell], total_cols: int) -> Tuple[bool, str]:
+        """
+        Check if a row is a title/merged header row rather than actual column headers.
+        
+        Returns (is_title, title_text)
+        
+        A row is considered a title row if:
+        - It has only one cell with content that spans multiple columns
+        - It has one cell with content and the rest are empty
+        - The content looks like a title (not typical header names like Date, Amount, etc.)
+        """
+        non_empty_cells = []
+        for col_id, cell in row_cells.items():
+            if cell.text_lines:
+                text = " ".join(cell.text_lines).strip()
+                if text:
+                    non_empty_cells.append((col_id, cell, text))
+        
+        # If only one cell has content
+        if len(non_empty_cells) == 1:
+            col_id, cell, text = non_empty_cells[0]
+            
+            # Check if it's a spanning cell (colspan > 1) or if there are many empty columns
+            if cell.colspan > 1 or total_cols > 2:
+                # Check if text looks like a title (longer text, not typical headers)
+                typical_headers = {'date', 'description', 'amount', 'balance', 'type', 
+                                   'reference', 'ref', 'transaction', 'debit', 'credit',
+                                   'check', 'number', 'id', 'name', 'value', 'total'}
+                text_lower = text.lower()
+                
+                # If text is long or doesn't look like a typical header
+                if len(text) > 30 or text_lower not in typical_headers:
+                    return True, text
+        
+        # Check if first cell has all the content and looks like a title
+        if len(non_empty_cells) == 1 and len(row_cells) > 2:
+            _, cell, text = non_empty_cells[0]
+            # Long text in first cell with many empty columns = likely title
+            if len(text) > 20:
+                return True, text
+        
+        return False, ""
+
+    def find_header_row(
+        self, 
+        rows_dict: Dict[int, Dict[int, TableCell]], 
+        sorted_row_ids: List[int],
+        sorted_col_ids: List[int]
+    ) -> Tuple[int, str]:
+        """
+        Find the actual header row index, skipping title rows.
+        
+        Returns (header_row_index, title_text)
+        """
+        title_text = ""
+        header_row_idx = 0
+        total_cols = len(sorted_col_ids)
+        
+        # Check first few rows for title rows
+        for i, row_id in enumerate(sorted_row_ids[:3]):  # Check first 3 rows max
+            row_cells = rows_dict.get(row_id, {})
+            is_title, title = self.is_title_row(row_cells, total_cols)
+            
+            if is_title:
+                title_text = title
+                header_row_idx = i + 1  # Header is the next row
+            else:
+                # Found a non-title row, this is likely the header
+                break
+        
+        return header_row_idx, title_text
+
     def extract_table_data(
         self, 
         document: Document, 
@@ -125,7 +197,7 @@ class TableDataRenderer(BaseRenderer):
                 rows_dict[cell.row_id] = {}
             rows_dict[cell.row_id][cell.col_id] = cell
         
-        # Sort rows
+        # Sort rows and columns
         sorted_row_ids = sorted(rows_dict.keys())
         
         if not sorted_row_ids:
@@ -137,22 +209,35 @@ class TableDataRenderer(BaseRenderer):
                 table_index=table_index
             )
         
-        # Find header row (first row or rows marked as headers)
-        header_row_id = sorted_row_ids[0]
-        header_cells = rows_dict.get(header_row_id, {})
-        
-        # Check if first row cells are marked as headers
-        first_row_is_header = any(
-            cell.is_header for cell in header_cells.values()
-        )
-        
         # Get all column IDs
         all_col_ids = set()
         for row_data in rows_dict.values():
             all_col_ids.update(row_data.keys())
         sorted_col_ids = sorted(all_col_ids)
         
-        # Extract headers
+        # Find the actual header row (skipping title rows)
+        header_row_idx, embedded_title = self.find_header_row(rows_dict, sorted_row_ids, sorted_col_ids)
+        
+        # Use embedded title if no external title found
+        if embedded_title and not title:
+            title = embedded_title
+        elif embedded_title and title:
+            # Combine if both exist
+            title = f"{title} - {embedded_title}"
+        
+        # Make sure header_row_idx is valid
+        if header_row_idx >= len(sorted_row_ids):
+            header_row_idx = 0
+        
+        header_row_id = sorted_row_ids[header_row_idx]
+        header_cells = rows_dict.get(header_row_id, {})
+        
+        # Check if the header row cells are actually marked as headers
+        first_row_is_header = any(
+            cell.is_header for cell in header_cells.values()
+        )
+        
+        # Extract headers from the header row
         headers = []
         for col_id in sorted_col_ids:
             cell = header_cells.get(col_id)
@@ -162,17 +247,29 @@ class TableDataRenderer(BaseRenderer):
             else:
                 headers.append(f"Column_{col_id}")
         
-        # Extract data rows (skip header row)
-        data_row_ids = sorted_row_ids[1:] if first_row_is_header or len(sorted_row_ids) > 1 else []
+        # Determine data rows (everything after header, excluding title rows)
+        data_start_idx = header_row_idx + 1 if (first_row_is_header or header_row_idx > 0 or len(sorted_row_ids) > 1) else 0
+        data_row_ids = sorted_row_ids[data_start_idx:]
         
-        # If no explicit header row, use first row as data too
-        if not first_row_is_header and len(sorted_row_ids) == 1:
+        # If we have no data rows but have headers, something is wrong
+        # Try to use rows after the first one as data
+        if not data_row_ids and len(sorted_row_ids) > 1:
+            data_row_ids = sorted_row_ids[1:]
+        
+        # If still no data rows and only one row exists, use it as both header and data
+        if not data_row_ids and len(sorted_row_ids) == 1:
             data_row_ids = sorted_row_ids
             headers = [f"Column_{i}" for i in sorted_col_ids]
         
         transaction_data = []
         for row_id in data_row_ids:
             row_cells = rows_dict.get(row_id, {})
+            
+            # Skip rows that look like title rows in the middle of the table
+            is_title, _ = self.is_title_row(row_cells, len(sorted_col_ids))
+            if is_title:
+                continue
+            
             row_data = {}
             
             for idx, col_id in enumerate(sorted_col_ids):
@@ -189,6 +286,27 @@ class TableDataRenderer(BaseRenderer):
             
             if row_data:  # Only add non-empty rows
                 transaction_data.append(row_data)
+        
+        # Clean up headers - remove empty headers if all values in that column are empty
+        if transaction_data:
+            non_empty_headers = []
+            for header in headers:
+                has_data = any(row.get(header, "").strip() for row in transaction_data)
+                if has_data or header not in ["", "Column_0", "Column_1"]:
+                    non_empty_headers.append(header)
+            
+            # Only use cleaned headers if we have some
+            if non_empty_headers:
+                # Filter transaction data to only include non-empty headers
+                cleaned_data = []
+                for row in transaction_data:
+                    cleaned_row = {k: v for k, v in row.items() if k in non_empty_headers}
+                    if cleaned_row:
+                        cleaned_data.append(cleaned_row)
+                
+                if cleaned_data:
+                    headers = non_empty_headers
+                    transaction_data = cleaned_data
         
         return ExtractedTable(
             table_title=title,
@@ -236,4 +354,3 @@ class TableDataRenderer(BaseRenderer):
             total_tables=len(extracted_tables),
             metadata=metadata
         )
-
