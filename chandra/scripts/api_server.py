@@ -371,7 +371,87 @@ async def convert_document(
         )
 
 
-@app.post("/extract-tables", response_model=TableDataResponse)
+class ExtractTablesResponse(BaseModel):
+    """Flexible response for table extraction supporting multiple formats"""
+    success: bool
+    output_format: str
+    # For table_data/json format
+    tables: Optional[List[ExtractedTable]] = None
+    total_tables: Optional[int] = None
+    # For markdown format
+    markdown: Optional[str] = None
+    # For html format
+    html: Optional[str] = None
+    error: Optional[str] = None
+
+
+def _tables_to_markdown(tables: List[ExtractedTable]) -> str:
+    """Convert extracted tables to markdown format."""
+    markdown_parts = []
+    
+    for table in tables:
+        # Add title
+        if table.table_title:
+            markdown_parts.append(f"## {table.table_title}\n")
+        
+        if not table.headers or not table.transactionData:
+            continue
+        
+        # Build markdown table
+        # Header row
+        header_row = "| " + " | ".join(table.headers) + " |"
+        separator = "| " + " | ".join(["---"] * len(table.headers)) + " |"
+        
+        markdown_parts.append(header_row)
+        markdown_parts.append(separator)
+        
+        # Data rows
+        for row in table.transactionData:
+            values = [str(row.get(h, "")) for h in table.headers]
+            data_row = "| " + " | ".join(values) + " |"
+            markdown_parts.append(data_row)
+        
+        markdown_parts.append("")  # Empty line between tables
+    
+    return "\n".join(markdown_parts)
+
+
+def _tables_to_html(tables: List[ExtractedTable]) -> str:
+    """Convert extracted tables to HTML format."""
+    html_parts = []
+    
+    for table in tables:
+        # Add title
+        if table.table_title:
+            html_parts.append(f"<h3>{table.table_title}</h3>")
+        
+        if not table.headers or not table.transactionData:
+            continue
+        
+        html_parts.append("<table border='1'>")
+        
+        # Header row
+        html_parts.append("<thead><tr>")
+        for header in table.headers:
+            html_parts.append(f"<th>{header}</th>")
+        html_parts.append("</tr></thead>")
+        
+        # Data rows
+        html_parts.append("<tbody>")
+        for row in table.transactionData:
+            html_parts.append("<tr>")
+            for header in table.headers:
+                value = str(row.get(header, ""))
+                html_parts.append(f"<td>{value}</td>")
+            html_parts.append("</tr>")
+        html_parts.append("</tbody>")
+        
+        html_parts.append("</table><br>")
+    
+    return "\n".join(html_parts)
+
+
+@app.post("/extract-tables")
 async def extract_tables(
     file: UploadFile = File(..., description="PDF or image file to extract tables from"),
     page_range: Optional[str] = Form(default=None, description="Page range (e.g., '0,1,2' or '0-5')"),
@@ -380,22 +460,20 @@ async def extract_tables(
     """
     Extract only tables from a document (PDF or image).
     
-    This endpoint processes the document and returns only the extracted tables
-    in TabularJSON format, with:
-    - `table_title`: The title/caption of the table
-    - `headers`: Column headers
-    - `transactionData`: Array of row objects with header keys
+    This endpoint processes the document and returns only the extracted tables.
     
     **Output Formats:**
-    - `table_data`: TabularJSON format (default)
-    - `markdown`: Tables as markdown
-    - `html`: Tables as HTML
-    - `json`: Raw JSON structure
+    - `table_data` or `json`: TabularJSON format (default) - structured JSON with headers and transactionData
+    - `markdown`: Tables formatted as markdown
+    - `html`: Tables formatted as HTML
     
     **Supported Files:**
     - PDF files  
     - Images: PNG, JPG, JPEG, WebP, GIF, BMP, TIFF
     """
+    if output_format not in ["table_data", "json", "markdown", "html"]:
+        raise HTTPException(status_code=400, detail="Invalid output_format. Use: table_data, json, markdown, or html")
+    
     try:
         # Process the uploaded file
         images, tmp_path = await process_file(file, page_range)
@@ -434,11 +512,30 @@ async def extract_tables(
         # Cleanup
         os.unlink(tmp_path)
         
-        return TableDataResponse(
-            tables=all_tables,
-            total_tables=len(all_tables),
-            success=True
-        )
+        # Build response based on output format
+        if output_format in ["table_data", "json"]:
+            return ExtractTablesResponse(
+                success=True,
+                output_format=output_format,
+                tables=all_tables,
+                total_tables=len(all_tables)
+            )
+        elif output_format == "markdown":
+            markdown_output = _tables_to_markdown(all_tables)
+            return ExtractTablesResponse(
+                success=True,
+                output_format=output_format,
+                markdown=markdown_output,
+                total_tables=len(all_tables)
+            )
+        elif output_format == "html":
+            html_output = _tables_to_html(all_tables)
+            return ExtractTablesResponse(
+                success=True,
+                output_format=output_format,
+                html=html_output,
+                total_tables=len(all_tables)
+            )
         
     except Exception as e:
         traceback.print_exc()
