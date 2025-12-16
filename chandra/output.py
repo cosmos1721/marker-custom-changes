@@ -321,10 +321,113 @@ def _find_header_row(rows: list, total_cols: int) -> tuple[int, str]:
     return header_row_idx, title_text
 
 
+def _detect_repeating_header_pattern(headers: list[str]) -> tuple[bool, list[str], int]:
+    """
+    Detect if headers have a repeating pattern like:
+    [Date, Ledger balance, Date, Ledger balance, Date, Ledger balance]
+    
+    Returns (is_repeating, base_headers, repeat_count)
+    """
+    if len(headers) < 4:
+        return False, headers, 1
+    
+    # Try different repeat counts (2, 3, 4, etc.)
+    for repeat_count in range(2, len(headers) // 2 + 1):
+        if len(headers) % repeat_count != 0:
+            continue
+        
+        base_len = len(headers) // repeat_count
+        base_headers = headers[:base_len]
+        
+        # Check if all segments match the base
+        is_match = True
+        for seg in range(1, repeat_count):
+            segment = headers[seg * base_len:(seg + 1) * base_len]
+            # Normalize headers for comparison (ignore case, strip whitespace)
+            base_normalized = [h.lower().strip() for h in base_headers]
+            segment_normalized = [h.lower().strip() for h in segment]
+            
+            if base_normalized != segment_normalized:
+                is_match = False
+                break
+        
+        if is_match:
+            return True, base_headers, repeat_count
+    
+    return False, headers, 1
+
+
+def _flatten_multi_column_table(headers: list[str], raw_data: list[dict], 
+                                 base_headers: list[str], repeat_count: int) -> list[dict]:
+    """
+    Flatten a multi-column repeating table into a single-column format.
+    
+    For a table like:
+    | Date | Balance | Date | Balance | Date | Balance |
+    | 01/01| 100     | 01/02| 200     | 01/03| 300     |
+    | 01/04| 400     | 01/05| 500     |      |         |
+    
+    Becomes:
+    [{"Date": "01/01", "Balance": "100"}, 
+     {"Date": "01/02", "Balance": "200"}, 
+     {"Date": "01/03", "Balance": "300"},
+     {"Date": "01/04", "Balance": "400"}, 
+     {"Date": "01/05", "Balance": "500"}]
+    
+    Reading order: left to right, then top to bottom.
+    """
+    flattened = []
+    base_len = len(base_headers)
+    
+    for row in raw_data:
+        # Extract data for each column group in this row
+        for group_idx in range(repeat_count):
+            group_data = {}
+            has_content = False
+            
+            for base_idx, base_header in enumerate(base_headers):
+                # Find the corresponding header in the full headers list
+                full_idx = group_idx * base_len + base_idx
+                
+                # Get the actual header key from the row (might be slightly different)
+                actual_key = None
+                for key in row.keys():
+                    key_lower = key.lower().strip()
+                    base_lower = base_header.lower().strip()
+                    # Match if same name or with index suffix
+                    if key_lower == base_lower or key_lower.startswith(base_lower):
+                        # Check if this is the right group
+                        key_idx = list(row.keys()).index(key)
+                        if key_idx >= group_idx * base_len and key_idx < (group_idx + 1) * base_len:
+                            actual_key = key
+                            break
+                
+                if actual_key is None:
+                    # Fallback: use positional lookup
+                    keys_list = list(row.keys())
+                    if full_idx < len(keys_list):
+                        actual_key = keys_list[full_idx]
+                
+                if actual_key and actual_key in row:
+                    value = row[actual_key]
+                    group_data[base_header] = value
+                    if value and value.strip():
+                        has_content = True
+                else:
+                    group_data[base_header] = ""
+            
+            # Only add if there's actual content (not all empty)
+            if has_content:
+                flattened.append(group_data)
+    
+    return flattened
+
+
 def _extract_table_from_html(table_soup, page_number: int, table_index: int, 
                              external_title: str = "") -> ExtractedTable:
     """
     Extract structured data from an HTML table element.
+    Handles multi-column repeating tables (e.g., Date|Balance|Date|Balance|Date|Balance).
     """
     # Find all rows (in tbody, thead, or directly under table)
     rows = table_soup.find_all("tr")
@@ -386,8 +489,8 @@ def _extract_table_from_html(table_soup, page_number: int, table_index: int,
     if not data_rows and len(rows) > 1:
         data_rows = rows[1:]
     
-    # Extract transaction data
-    transaction_data = []
+    # Extract raw transaction data first
+    raw_transaction_data = []
     for row in data_rows:
         cells = row.find_all(["th", "td"])
         
@@ -422,11 +525,24 @@ def _extract_table_from_html(table_soup, page_number: int, table_index: int,
             col_idx += 1
         
         if row_data:
-            transaction_data.append(row_data)
+            raw_transaction_data.append(row_data)
+    
+    # Check for repeating header pattern (multi-column tables)
+    is_repeating, base_headers, repeat_count = _detect_repeating_header_pattern(headers)
+    
+    if is_repeating and repeat_count > 1:
+        # Flatten the multi-column table
+        transaction_data = _flatten_multi_column_table(
+            headers, raw_transaction_data, base_headers, repeat_count
+        )
+        final_headers = base_headers
+    else:
+        transaction_data = raw_transaction_data
+        final_headers = headers
     
     return ExtractedTable(
         table_title=title,
-        headers=headers,
+        headers=final_headers,
         transactionData=transaction_data,
         page_number=page_number,
         table_index=table_index
