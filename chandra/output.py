@@ -357,7 +357,7 @@ def _detect_repeating_header_pattern(headers: list[str]) -> tuple[bool, list[str
     return False, headers, 1
 
 
-def _flatten_multi_column_table(headers: list[str], raw_data: list[dict], 
+def _flatten_multi_column_table(row_values_list: list[list[str]], 
                                  base_headers: list[str], repeat_count: int) -> list[dict]:
     """
     Flatten a multi-column repeating table into a single-column format.
@@ -366,6 +366,11 @@ def _flatten_multi_column_table(headers: list[str], raw_data: list[dict],
     | Date | Balance | Date | Balance | Date | Balance |
     | 01/01| 100     | 01/02| 200     | 01/03| 300     |
     | 01/04| 400     | 01/05| 500     |      |         |
+    
+    row_values_list = [
+        ["01/01", "100", "01/02", "200", "01/03", "300"],
+        ["01/04", "400", "01/05", "500", "", ""]
+    ]
     
     Becomes:
     [{"Date": "01/01", "Balance": "100"}, 
@@ -379,37 +384,18 @@ def _flatten_multi_column_table(headers: list[str], raw_data: list[dict],
     flattened = []
     base_len = len(base_headers)
     
-    for row in raw_data:
-        # Extract data for each column group in this row
+    for row_values in row_values_list:
+        # Extract data for each column group in this row (left to right)
         for group_idx in range(repeat_count):
             group_data = {}
             has_content = False
             
             for base_idx, base_header in enumerate(base_headers):
-                # Find the corresponding header in the full headers list
-                full_idx = group_idx * base_len + base_idx
+                # Calculate the position in the flat row values list
+                value_idx = group_idx * base_len + base_idx
                 
-                # Get the actual header key from the row (might be slightly different)
-                actual_key = None
-                for key in row.keys():
-                    key_lower = key.lower().strip()
-                    base_lower = base_header.lower().strip()
-                    # Match if same name or with index suffix
-                    if key_lower == base_lower or key_lower.startswith(base_lower):
-                        # Check if this is the right group
-                        key_idx = list(row.keys()).index(key)
-                        if key_idx >= group_idx * base_len and key_idx < (group_idx + 1) * base_len:
-                            actual_key = key
-                            break
-                
-                if actual_key is None:
-                    # Fallback: use positional lookup
-                    keys_list = list(row.keys())
-                    if full_idx < len(keys_list):
-                        actual_key = keys_list[full_idx]
-                
-                if actual_key and actual_key in row:
-                    value = row[actual_key]
+                if value_idx < len(row_values):
+                    value = row_values[value_idx]
                     group_data[base_header] = value
                     if value and value.strip():
                         has_content = True
@@ -489,55 +475,80 @@ def _extract_table_from_html(table_soup, page_number: int, table_index: int,
     if not data_rows and len(rows) > 1:
         data_rows = rows[1:]
     
-    # Extract raw transaction data first
-    raw_transaction_data = []
-    for row in data_rows:
-        cells = row.find_all(["th", "td"])
-        
-        # Skip rows that look like title rows
-        is_title, _ = _is_title_row(cells, max_cols)
-        if is_title:
-            continue
-        
-        row_data = {}
-        col_idx = 0
-        
-        for cell in cells:
-            cell_text = _get_cell_text(cell)
-            colspan = int(cell.get("colspan", 1))
-            
-            for j in range(colspan):
-                if col_idx < len(headers):
-                    header_key = headers[col_idx]
-                else:
-                    header_key = f"Column_{col_idx}"
-                
-                if j == 0:
-                    row_data[header_key] = cell_text
-                else:
-                    row_data[header_key] = ""  # Empty for spanned columns
-                    
-                col_idx += 1
-        
-        # Fill remaining columns with empty strings
-        while col_idx < len(headers):
-            row_data[headers[col_idx]] = ""
-            col_idx += 1
-        
-        if row_data:
-            raw_transaction_data.append(row_data)
-    
-    # Check for repeating header pattern (multi-column tables)
+    # Check for repeating header pattern BEFORE extracting data
     is_repeating, base_headers, repeat_count = _detect_repeating_header_pattern(headers)
     
     if is_repeating and repeat_count > 1:
+        # For repeating headers, extract as list of values (not dict) to preserve order
+        row_values_list = []
+        for row in data_rows:
+            cells = row.find_all(["th", "td"])
+            
+            # Skip rows that look like title rows
+            is_title, _ = _is_title_row(cells, max_cols)
+            if is_title:
+                continue
+            
+            row_values = []
+            for cell in cells:
+                cell_text = _get_cell_text(cell)
+                colspan = int(cell.get("colspan", 1))
+                
+                row_values.append(cell_text)
+                # Add empty strings for spanned columns
+                for j in range(1, colspan):
+                    row_values.append("")
+            
+            # Pad to max columns
+            while len(row_values) < len(headers):
+                row_values.append("")
+            
+            row_values_list.append(row_values)
+        
         # Flatten the multi-column table
         transaction_data = _flatten_multi_column_table(
-            headers, raw_transaction_data, base_headers, repeat_count
+            row_values_list, base_headers, repeat_count
         )
         final_headers = base_headers
     else:
-        transaction_data = raw_transaction_data
+        # Standard extraction for non-repeating tables
+        transaction_data = []
+        for row in data_rows:
+            cells = row.find_all(["th", "td"])
+            
+            # Skip rows that look like title rows
+            is_title, _ = _is_title_row(cells, max_cols)
+            if is_title:
+                continue
+            
+            row_data = {}
+            col_idx = 0
+            
+            for cell in cells:
+                cell_text = _get_cell_text(cell)
+                colspan = int(cell.get("colspan", 1))
+                
+                for j in range(colspan):
+                    if col_idx < len(headers):
+                        header_key = headers[col_idx]
+                    else:
+                        header_key = f"Column_{col_idx}"
+                    
+                    if j == 0:
+                        row_data[header_key] = cell_text
+                    else:
+                        row_data[header_key] = ""  # Empty for spanned columns
+                        
+                    col_idx += 1
+            
+            # Fill remaining columns with empty strings
+            while col_idx < len(headers):
+                row_data[headers[col_idx]] = ""
+                col_idx += 1
+            
+            if row_data:
+                transaction_data.append(row_data)
+        
         final_headers = headers
     
     return ExtractedTable(
