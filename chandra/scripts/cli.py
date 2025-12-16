@@ -1,4 +1,5 @@
 import json
+from dataclasses import asdict
 from pathlib import Path
 from typing import List
 
@@ -45,6 +46,7 @@ def save_merged_output(
     results: List,
     save_images: bool = True,
     save_html: bool = True,
+    save_table_data: bool = True,
     paginate_output: bool = False,
 ):
     """Save merged OCR results for all pages to output directory."""
@@ -57,6 +59,7 @@ def save_merged_output(
     all_markdown = []
     all_html = []
     all_metadata = []
+    all_tables = []
     total_tokens = 0
     total_chunks = 0
     total_images = 0
@@ -76,12 +79,18 @@ def save_merged_output(
         total_chunks += len(result.chunks)
         total_images += len(result.images)
 
+        # Collect table data
+        if result.table_data:
+            for table in result.table_data.tables:
+                all_tables.append(asdict(table))
+
         page_metadata = {
             "page_num": page_num,
             "page_box": result.page_box,
             "token_count": result.token_count,
             "num_chunks": len(result.chunks),
             "num_images": len(result.images),
+            "num_tables": result.table_data.total_tables if result.table_data else 0,
         }
         all_metadata.append(page_metadata)
 
@@ -105,6 +114,17 @@ def save_merged_output(
         with open(html_path, "w", encoding="utf-8") as f:
             f.write("".join(all_html))
 
+    # Save table data if requested
+    if save_table_data and all_tables:
+        table_data_path = file_output_dir / f"{safe_name}_table_data.json"
+        table_output = {
+            "tables": all_tables,
+            "total_tables": len(all_tables),
+        }
+        with open(table_data_path, "w", encoding="utf-8") as f:
+            json.dump(table_output, f, indent=2)
+        click.echo(f"  Saved table data: {table_data_path} ({len(all_tables)} table(s))")
+
     # Save combined metadata
     metadata = {
         "file_name": file_name,
@@ -112,6 +132,7 @@ def save_merged_output(
         "total_token_count": total_tokens,
         "total_chunks": total_chunks,
         "total_images": total_images,
+        "total_tables": len(all_tables),
         "pages": all_metadata,
     }
     metadata_path = file_output_dir / f"{safe_name}_metadata.json"
@@ -170,6 +191,11 @@ def save_merged_output(
     help="Save HTML output files.",
 )
 @click.option(
+    "--save-table-data/--no-table-data",
+    default=True,
+    help="Save table data as JSON (TabularJSON format).",
+)
+@click.option(
     "--batch-size",
     type=int,
     default=None,
@@ -191,6 +217,7 @@ def main(
     include_images: bool,
     include_headers_footers: bool,
     save_html: bool,
+    save_table_data: bool,
     batch_size: int,
     paginate_output: bool,
 ):
@@ -279,6 +306,7 @@ def main(
                 all_results,
                 save_images=include_images,
                 save_html=save_html,
+                save_table_data=save_table_data,
                 paginate_output=paginate_output,
             )
 

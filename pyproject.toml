@@ -27,6 +27,9 @@ dependencies = [
     "transformers>=4.57.1",
     "streamlit>=1.50.0",
     "accelerate>=1.11.0",
+    "fastapi>=0.115.0",
+    "uvicorn>=0.32.0",
+    "python-multipart>=0.0.9",
 ]
 
 [build-system]
@@ -38,6 +41,7 @@ chandra = "chandra.scripts.cli:main"
 chandra_app = "chandra.scripts.run_app:main"
 chandra_screenshot = "chandra.scripts.screenshot_app:main"
 chandra_vllm = "chandra.scripts.vllm:main"
+chandra_api = "chandra.scripts.api_server:main"
 
 [tool.setuptools.packages.find]
 include = ["chandra*"]

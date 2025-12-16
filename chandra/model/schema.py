@@ -1,5 +1,5 @@
-from dataclasses import dataclass
-from typing import List
+from dataclasses import dataclass, field
+from typing import List, Any
 
 from PIL import Image
 
@@ -19,6 +19,23 @@ class BatchInputItem:
 
 
 @dataclass
+class ExtractedTableData:
+    """A single extracted table with title and data"""
+    table_title: str
+    headers: List[str]
+    transactionData: List[dict]
+    page_number: int
+    table_index: int
+
+
+@dataclass
+class TableDataResult:
+    """Output containing all extracted tables"""
+    tables: List[ExtractedTableData]
+    total_tables: int
+
+
+@dataclass
 class BatchOutputItem:
     markdown: str
     html: str
@@ -28,3 +45,4 @@ class BatchOutputItem:
     token_count: int
     images: dict
     error: bool
+    table_data: TableDataResult | None = None

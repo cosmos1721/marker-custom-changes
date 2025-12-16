@@ -226,3 +226,302 @@ def parse_chunks(html: str, image: Image.Image, bbox_scale=settings.BBOX_SCALE):
     layout = parse_layout(html, image, bbox_scale=bbox_scale)
     chunks = [asdict(block) for block in layout]
     return chunks
+
+
+@dataclass
+class ExtractedTable:
+    """A single extracted table with title and data"""
+    table_title: str
+    headers: list[str]
+    transactionData: list[dict]
+    page_number: int
+    table_index: int
+
+
+@dataclass  
+class TableDataOutput:
+    """Output containing all extracted tables"""
+    tables: list[ExtractedTable]
+    total_tables: int
+
+
+def _get_cell_text(cell) -> str:
+    """Extract text from a table cell, handling br tags and nested content."""
+    if cell is None:
+        return ""
+    
+    # Replace br tags with newlines for multi-line content
+    for br in cell.find_all("br"):
+        br.replace_with("\n")
+    
+    text = cell.get_text(separator=" ", strip=True)
+    # Clean up multiple spaces
+    text = re.sub(r'\s+', ' ', text).strip()
+    return text
+
+
+def _is_title_row(row_cells: list, total_cols: int) -> tuple[bool, str]:
+    """
+    Check if a row is a title/merged header row rather than actual column headers.
+    
+    Returns (is_title, title_text)
+    
+    A row is considered a title row if:
+    - It has only one cell with content that spans multiple columns
+    - It has one cell with content and the rest are empty
+    """
+    non_empty_cells = []
+    for cell in row_cells:
+        text = _get_cell_text(cell)
+        if text:
+            colspan = int(cell.get("colspan", 1))
+            non_empty_cells.append((cell, text, colspan))
+    
+    # If only one cell has content
+    if len(non_empty_cells) == 1:
+        cell, text, colspan = non_empty_cells[0]
+        
+        # Check if it's a spanning cell (colspan > 1) or if there are many empty columns
+        if colspan > 1 or total_cols > 2:
+            # Check if text looks like a title (longer text, not typical headers)
+            typical_headers = {'date', 'description', 'amount', 'balance', 'type', 
+                              'reference', 'ref', 'transaction', 'debit', 'credit',
+                              'check', 'number', 'id', 'name', 'value', 'total',
+                              'withdrawals', 'deposits'}
+            text_lower = text.lower()
+            
+            # If text is long or doesn't look like a typical header
+            if len(text) > 30 or text_lower not in typical_headers:
+                return True, text
+    
+    return False, ""
+
+
+def _find_header_row(rows: list, total_cols: int) -> tuple[int, str]:
+    """
+    Find the actual header row index, skipping title rows.
+    
+    Returns (header_row_index, title_text)
+    """
+    title_text = ""
+    header_row_idx = 0
+    
+    # Check first few rows for title rows
+    for i, row in enumerate(rows[:3]):  # Check first 3 rows max
+        cells = row.find_all(["th", "td"])
+        is_title, title = _is_title_row(cells, total_cols)
+        
+        if is_title:
+            title_text = title
+            header_row_idx = i + 1  # Header is the next row
+        else:
+            # Found a non-title row, this is likely the header
+            break
+    
+    return header_row_idx, title_text
+
+
+def _extract_table_from_html(table_soup, page_number: int, table_index: int, 
+                             external_title: str = "") -> ExtractedTable:
+    """
+    Extract structured data from an HTML table element.
+    """
+    # Find all rows (in tbody, thead, or directly under table)
+    rows = table_soup.find_all("tr")
+    
+    if not rows:
+        return ExtractedTable(
+            table_title=external_title,
+            headers=[],
+            transactionData=[],
+            page_number=page_number,
+            table_index=table_index
+        )
+    
+    # Get max columns count
+    max_cols = 0
+    for row in rows:
+        cells = row.find_all(["th", "td"])
+        col_count = sum(int(cell.get("colspan", 1)) for cell in cells)
+        max_cols = max(max_cols, col_count)
+    
+    # Find header row (skipping title rows)
+    header_row_idx, embedded_title = _find_header_row(rows, max_cols)
+    
+    # Use embedded title if no external title found
+    title = external_title
+    if embedded_title and not title:
+        title = embedded_title
+    elif embedded_title and title:
+        title = f"{title} - {embedded_title}"
+    
+    # Ensure header_row_idx is valid
+    if header_row_idx >= len(rows):
+        header_row_idx = 0
+    
+    # Extract headers
+    header_row = rows[header_row_idx]
+    header_cells = header_row.find_all(["th", "td"])
+    
+    # Check if header row has th elements (explicitly marked as headers)
+    has_th_headers = any(cell.name == "th" for cell in header_cells)
+    
+    headers = []
+    for i, cell in enumerate(header_cells):
+        header_text = _get_cell_text(cell)
+        colspan = int(cell.get("colspan", 1))
+        
+        # Add header for each column it spans
+        for j in range(colspan):
+            if j == 0:
+                headers.append(header_text if header_text else f"Column_{i}")
+            else:
+                headers.append(f"{header_text}_{j}" if header_text else f"Column_{i}_{j}")
+    
+    # Determine data rows
+    data_start_idx = header_row_idx + 1 if (has_th_headers or header_row_idx > 0 or len(rows) > 1) else 0
+    data_rows = rows[data_start_idx:]
+    
+    # If no data rows, use the rows after the first one
+    if not data_rows and len(rows) > 1:
+        data_rows = rows[1:]
+    
+    # Extract transaction data
+    transaction_data = []
+    for row in data_rows:
+        cells = row.find_all(["th", "td"])
+        
+        # Skip rows that look like title rows
+        is_title, _ = _is_title_row(cells, max_cols)
+        if is_title:
+            continue
+        
+        row_data = {}
+        col_idx = 0
+        
+        for cell in cells:
+            cell_text = _get_cell_text(cell)
+            colspan = int(cell.get("colspan", 1))
+            
+            for j in range(colspan):
+                if col_idx < len(headers):
+                    header_key = headers[col_idx]
+                else:
+                    header_key = f"Column_{col_idx}"
+                
+                if j == 0:
+                    row_data[header_key] = cell_text
+                else:
+                    row_data[header_key] = ""  # Empty for spanned columns
+                    
+                col_idx += 1
+        
+        # Fill remaining columns with empty strings
+        while col_idx < len(headers):
+            row_data[headers[col_idx]] = ""
+            col_idx += 1
+        
+        if row_data:
+            transaction_data.append(row_data)
+    
+    return ExtractedTable(
+        table_title=title,
+        headers=headers,
+        transactionData=transaction_data,
+        page_number=page_number,
+        table_index=table_index
+    )
+
+
+def _find_table_title(layout_blocks: list, table_block_idx: int) -> str:
+    """
+    Try to find a title for the table by looking at blocks above it.
+    Usually the title is a text block or section header right above the table.
+    """
+    if table_block_idx <= 0:
+        return ""
+    
+    table_block = layout_blocks[table_block_idx]
+    table_top = table_block.bbox[1]  # top y-coordinate of table
+    
+    # Look at blocks before the table
+    for i in range(table_block_idx - 1, max(0, table_block_idx - 4), -1):
+        block = layout_blocks[i]
+        block_bottom = block.bbox[3]
+        
+        # Block should be above the table (its bottom is above table's top)
+        # and relatively close
+        if block_bottom <= table_top:
+            distance = table_top - block_bottom
+            if distance < 100:  # Within 100 pixels
+                if block.label in ["Text", "Section-Header", "Caption"]:
+                    # Parse the content to get text
+                    soup = BeautifulSoup(block.content, "html.parser")
+                    text = soup.get_text(separator=" ", strip=True)
+                    if text and len(text.strip()) > 0 and len(text.strip()) < 200:
+                        return text.strip()
+    
+    return ""
+
+
+def parse_table_data(html: str, image: Image.Image, page_number: int = 0, 
+                     bbox_scale=settings.BBOX_SCALE) -> TableDataOutput:
+    """
+    Extract all tables from the HTML output in structured TabularJSON format.
+    
+    Returns a TableDataOutput with:
+    - tables: list of ExtractedTable objects
+    - total_tables: count of tables found
+    """
+    layout_blocks = parse_layout(html, image, bbox_scale=bbox_scale)
+    
+    extracted_tables = []
+    table_index = 0
+    
+    for idx, block in enumerate(layout_blocks):
+        if block.label in ["Table", "Form", "Table-Of-Contents"]:
+            # Find title from blocks above
+            title = _find_table_title(layout_blocks, idx)
+            
+            # Parse the table HTML
+            table_soup = BeautifulSoup(block.content, "html.parser")
+            table_element = table_soup.find("table")
+            
+            if table_element:
+                extracted = _extract_table_from_html(
+                    table_element, 
+                    page_number=page_number,
+                    table_index=table_index,
+                    external_title=title
+                )
+            else:
+                # Try parsing the content as-is if no table tag found
+                extracted = _extract_table_from_html(
+                    table_soup,
+                    page_number=page_number,
+                    table_index=table_index,
+                    external_title=title
+                )
+            
+            extracted_tables.append(extracted)
+            table_index += 1
+    
+    return TableDataOutput(
+        tables=extracted_tables,
+        total_tables=len(extracted_tables)
+    )
+
+
+def parse_tables_only(html: str, image: Image.Image, page_number: int = 0,
+                      bbox_scale=settings.BBOX_SCALE) -> str:
+    """
+    Extract only table content from the HTML, returning HTML with tables only.
+    """
+    layout_blocks = parse_layout(html, image, bbox_scale=bbox_scale)
+    
+    table_html = ""
+    for block in layout_blocks:
+        if block.label in ["Table", "Form"]:
+            table_html += block.content
+    
+    return table_html

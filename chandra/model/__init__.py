@@ -1,9 +1,10 @@
+from dataclasses import asdict
 from typing import List
 
 from chandra.model.hf import load_model, generate_hf
-from chandra.model.schema import BatchInputItem, BatchOutputItem
+from chandra.model.schema import BatchInputItem, BatchOutputItem, TableDataResult, ExtractedTableData
 from chandra.model.vllm import generate_vllm
-from chandra.output import parse_markdown, parse_html, parse_chunks, extract_images
+from chandra.output import parse_markdown, parse_html, parse_chunks, extract_images, parse_table_data
 from chandra.settings import settings
 
 
@@ -29,6 +30,7 @@ class InferenceManager:
             )
         bbox_scale = kwargs.pop("bbox_scale", settings.BBOX_SCALE)
         vllm_api_base = kwargs.pop("vllm_api_base", settings.VLLM_API_BASE)
+        include_table_data = kwargs.pop("include_table_data", True)
 
         if self.method == "vllm":
             results = generate_vllm(
@@ -48,8 +50,32 @@ class InferenceManager:
             )
 
         output = []
-        for result, input_item in zip(results, batch):
+        for page_idx, (result, input_item) in enumerate(zip(results, batch)):
             chunks = parse_chunks(result.raw, input_item.image, bbox_scale=bbox_scale)
+            
+            # Extract table data if requested
+            table_data_result = None
+            if include_table_data:
+                raw_table_data = parse_table_data(
+                    result.raw, input_item.image, 
+                    page_number=page_idx, bbox_scale=bbox_scale
+                )
+                # Convert to schema types
+                tables = [
+                    ExtractedTableData(
+                        table_title=t.table_title,
+                        headers=t.headers,
+                        transactionData=t.transactionData,
+                        page_number=t.page_number,
+                        table_index=t.table_index
+                    )
+                    for t in raw_table_data.tables
+                ]
+                table_data_result = TableDataResult(
+                    tables=tables,
+                    total_tables=raw_table_data.total_tables
+                )
+            
             output.append(
                 BatchOutputItem(
                     markdown=parse_markdown(result.raw, **output_kwargs),
@@ -60,6 +86,7 @@ class InferenceManager:
                     token_count=result.token_count,
                     images=extract_images(result.raw, chunks, input_item.image),
                     error=result.error,
+                    table_data=table_data_result,
                 )
             )
         return output
