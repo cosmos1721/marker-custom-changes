@@ -224,3 +224,10 @@ __marimo__/
 .venv
 
 .idea/
+
+
+
+testing
+
+#Ignore cursor AI rules
+.cursor\rules\codacy.mdc
